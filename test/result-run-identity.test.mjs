@@ -26,6 +26,18 @@ test("infers matrix worker run identity", () => {
   );
 });
 
+test("infers worker run identity from Windows paths", () => {
+  assert.deepEqual(
+    inferResultRunIdentity("C:\\tmp\\artifacts\\projectclownfish-27570100673-1-12\\cluster\\result.json"),
+    {
+      run_id: "27570100673-1-12",
+      workflow_run_id: "27570100673",
+      run_attempt: "1",
+      matrix_index: "12",
+    },
+  );
+});
+
 test("returns null when no ProjectClownfish artifact path is present", () => {
   assert.equal(inferResultRunIdentity("/tmp/artifacts/other/result.json"), null);
 });

@@ -3,10 +3,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { currentProjectRepo, parseArgs, repoRoot } from "./lib.mjs";
+import { inferResultRunIdentity } from "./result-run-identity.mjs";
 
 const args = parseArgs(process.argv.slice(2));
 const repo = String(args.repo ?? currentProjectRepo());
 const workflow = String(args.workflow ?? "cluster-worker.yml");
+const ghBin = String(args["gh-bin"] ?? process.env.GH_BIN ?? "gh");
 const outDir = path.resolve(String(args.out ?? path.join(repoRoot(), ".projectclownfish", "backfill", "artifacts")));
 const runsJson = path.resolve(String(args["runs-json"] ?? path.join(outDir, "runs.json")));
 const manifestPath = path.resolve(String(args.manifest ?? path.join(outDir, "backfill-manifest.json")));
@@ -20,6 +22,7 @@ const requestedRunAttempt = args["run-attempt"] ? String(args["run-attempt"]) : 
 const dryRun = Boolean(args["dry-run"]);
 const allowPartial = Boolean(args["allow-partial"]) || process.env.CLOWNFISH_BACKFILL_ALLOW_PARTIAL === "1";
 const batchChildRunIds = new Map();
+const batchJobsByRunId = new Map();
 const runAttempts = new Map();
 const artifactNamesByRunId = new Map();
 
@@ -66,19 +69,7 @@ for (const run of candidates) {
   }
 }
 
-const metadataRows = (dryRun ? candidates : manifest.downloaded).map((row) => ({
-  databaseId: row.databaseId ?? row.run_id,
-  id: row.databaseId ?? row.run_id,
-  run_id: String(row.databaseId ?? row.run_id),
-  run_attempt: String(row.runAttempt ?? row.run_attempt ?? "1"),
-  url: row.url ?? null,
-  headSha: row.headSha ?? row.head_sha ?? null,
-  head_sha: row.headSha ?? row.head_sha ?? null,
-  status: row.status ?? null,
-  conclusion: row.conclusion ?? null,
-  createdAt: row.createdAt ?? row.created_at ?? null,
-  updatedAt: row.updatedAt ?? row.updated_at ?? null,
-}));
+const metadataRows = buildMetadataRows(dryRun ? candidates : manifest.downloaded);
 
 if (!dryRun) {
   fs.mkdirSync(path.dirname(runsJson), { recursive: true });
@@ -123,6 +114,110 @@ function selectCandidates(runs, requested) {
     if (byId.size >= limit) break;
   }
   return [...byId.values()].slice(0, limit);
+}
+
+function buildMetadataRows(rows) {
+  return rows.flatMap((row) => {
+    if (!dryRun && workflow === "cluster-batch.yml" && row.artifact_dir) {
+      const childRows = batchChildMetadataRows(row);
+      if (childRows.length > 0) return childRows;
+    }
+    return [metadataRow(row)];
+  });
+}
+
+function batchChildMetadataRows(row) {
+  const jobsBySource = batchJobMetadataBySourceJob(row);
+  return findResultPaths(row.artifact_dir)
+    .map((resultPath) => {
+      const identity = inferResultRunIdentity(resultPath);
+      if (!identity?.run_id) return null;
+      const sourceJob = readSiblingJson(path.dirname(resultPath), "cluster-plan.json")?.source_job ?? null;
+      const job = sourceJob ? jobsBySource.get(sourceJob) : null;
+      return metadataRow(row, {
+        databaseId: identity.run_id,
+        id: identity.run_id,
+        run_id: identity.run_id,
+        workflow_run_id: identity.workflow_run_id,
+        run_attempt: identity.run_attempt,
+        matrix_index: identity.matrix_index,
+        status: job?.status ?? row.status,
+        conclusion: job?.conclusion ?? row.conclusion,
+        createdAt: job?.startedAt ?? job?.started_at ?? row.createdAt,
+        updatedAt: job?.completedAt ?? job?.completed_at ?? row.updatedAt,
+      });
+    })
+    .filter(Boolean);
+}
+
+function metadataRow(row, overrides = {}) {
+  const runId = String(overrides.run_id ?? overrides.databaseId ?? row.databaseId ?? row.run_id);
+  const runAttempt = String(overrides.run_attempt ?? row.runAttempt ?? row.run_attempt ?? "1");
+  const headSha = overrides.headSha ?? overrides.head_sha ?? row.headSha ?? row.head_sha ?? null;
+  return {
+    databaseId: overrides.databaseId ?? row.databaseId ?? row.run_id,
+    id: overrides.id ?? overrides.databaseId ?? row.databaseId ?? row.run_id,
+    run_id: runId,
+    workflow_run_id: overrides.workflow_run_id ?? row.workflow_run_id ?? row.databaseId ?? row.run_id,
+    run_attempt: runAttempt,
+    matrix_index: overrides.matrix_index ?? row.matrix_index ?? null,
+    url: overrides.url ?? row.url ?? null,
+    headSha,
+    head_sha: headSha,
+    status: overrides.status ?? row.status ?? null,
+    conclusion: overrides.conclusion ?? row.conclusion ?? null,
+    createdAt: overrides.createdAt ?? overrides.created_at ?? row.createdAt ?? row.created_at ?? null,
+    updatedAt: overrides.updatedAt ?? overrides.updated_at ?? row.updatedAt ?? row.updated_at ?? null,
+  };
+}
+
+function findResultPaths(inputPath) {
+  if (!fs.existsSync(inputPath)) return [];
+  const out = [];
+  for (const entry of fs.readdirSync(inputPath, { recursive: true })) {
+    const candidate = path.join(inputPath, String(entry));
+    if (path.basename(candidate) === "result.json" && fs.statSync(candidate).isFile()) out.push(candidate);
+  }
+  return out.sort();
+}
+
+function readSiblingJson(runDir, filename) {
+  const direct = path.join(runDir, filename);
+  if (fs.existsSync(direct)) return readJson(direct);
+  for (const entry of fs.readdirSync(runDir, { recursive: true })) {
+    const candidate = path.join(runDir, String(entry));
+    if (path.basename(candidate) === filename && fs.statSync(candidate).isFile()) return readJson(candidate);
+  }
+  return null;
+}
+
+function batchJobMetadataBySourceJob(row) {
+  const runId = String(row.databaseId ?? row.workflow_run_id ?? row.run_id ?? "");
+  if (!runId) return new Map();
+  const runAttempt = selectedRunAttempt(row);
+  const cacheKey = `${runId}-${runAttempt}`;
+  const cached = batchJobsByRunId.get(cacheKey);
+  if (cached) return cached;
+
+  const details = ghJson(["run", "view", runId, "--repo", repo, "--attempt", runAttempt, "--json", "jobs"]);
+  const out = new Map();
+  for (const job of details?.jobs ?? []) {
+    const sourceJob = sourceJobFromBatchJobName(job?.name);
+    if (!sourceJob) continue;
+    out.set(sourceJob, {
+      status: job.status ?? null,
+      conclusion: job.conclusion ?? null,
+      startedAt: job.startedAt ?? job.started_at ?? null,
+      completedAt: job.completedAt ?? job.completed_at ?? null,
+    });
+  }
+  batchJobsByRunId.set(cacheKey, out);
+  return out;
+}
+
+function sourceJobFromBatchJobName(name) {
+  const match = String(name ?? "").match(/^Plan cluster \((jobs\/.+\.md)\)$/);
+  return match?.[1] ?? null;
 }
 
 function runFromRequestedId(runId, runs) {
@@ -368,24 +463,34 @@ function summarizeRun(run) {
 }
 
 function ghJson(ghArgs) {
-  const output = execFileSync("gh", ghArgs, {
+  const output = execFileSync(ghBin, ghArgs, {
     cwd: repoRoot(),
     env: ghEnv(),
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
     maxBuffer: 128 * 1024 * 1024,
+    shell: shouldUseShellForCommand(ghBin),
   });
   return JSON.parse(stripAnsi(output) || "null");
 }
 
+function readJson(filePath) {
+  return JSON.parse(fs.readFileSync(filePath, "utf8"));
+}
+
 function spawnGh(ghArgs) {
-  return spawnSync("gh", ghArgs, {
+  return spawnSync(ghBin, ghArgs, {
     cwd: repoRoot(),
     env: ghEnv(),
     encoding: "utf8",
     stdio: "pipe",
     maxBuffer: 64 * 1024 * 1024,
+    shell: shouldUseShellForCommand(ghBin),
   });
+}
+
+function shouldUseShellForCommand(command) {
+  return process.platform === "win32" && /\.(?:cmd|bat)$/i.test(String(command));
 }
 
 function ghEnv() {
