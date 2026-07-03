@@ -107,7 +107,7 @@ function resolveReportPath(value) {
 }
 
 function inferRunId(filePath) {
-  return inferResultRunIdentity(filePath)?.workflow_run_id ?? null;
+  return inferResultRunIdentity(filePath)?.run_id ?? null;
 }
 
 function remainingResultRunIds(root) {

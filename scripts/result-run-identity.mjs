@@ -1,6 +1,6 @@
 export function inferResultRunIdentity(filePath) {
   const value = String(filePath ?? "");
-  const matrix = value.match(/projectclownfish(?:-worker)?-(\d+)-(\d+)-(\d+)(?:\/|$)/);
+  const matrix = value.match(/projectclownfish(?:-worker)?-(\d+)-(\d+)-(\d+)(?:[\\/]|$)/);
   if (matrix) {
     return {
       run_id: `${matrix[1]}-${matrix[2]}-${matrix[3]}`,
@@ -10,7 +10,7 @@ export function inferResultRunIdentity(filePath) {
     };
   }
 
-  const single = value.match(/projectclownfish(?:-worker)?-(\d+)-(\d+)(?:\/|$)/);
+  const single = value.match(/projectclownfish(?:-worker)?-(\d+)-(\d+)(?:[\\/]|$)/);
   if (single) {
     return {
       run_id: single[1],

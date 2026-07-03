@@ -3,6 +3,7 @@ name: publish cluster results
 on:
   schedule:
     - cron: "*/10 * * * *"
+    - cron: "17 6 * * *"
   workflow_dispatch:
     inputs:
       run_id:
@@ -76,6 +77,7 @@ jobs:
           BACKFILL_CONCLUSION: ${{ github.event.inputs.conclusion || 'success' }}
           BACKFILL_ORDER: ${{ github.event.inputs.order || 'newest' }}
           BACKFILL_WORKFLOW: ${{ github.event.workflow_run.name == 'cluster batch' && 'cluster-batch.yml' || 'cluster-worker.yml' }}
+          PUBLISH_AGGREGATE: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.aggregate || github.event.schedule == '17 6 * * *' && 'true' || 'false' }}
         run: |
           set -euo pipefail
           git fetch origin main
@@ -97,6 +99,11 @@ jobs:
           fi
           npm run backfill-results -- "${args[@]}"
           if node -e 'const fs=require("node:fs"); const rows=JSON.parse(fs.readFileSync("artifacts/runs.json","utf8")); process.exit(rows.length === 0 ? 0 : 1)'; then
+            if [ "$PUBLISH_AGGREGATE" = "true" ]; then
+              echo "has_results=true" >> "$GITHUB_OUTPUT"
+              echo "No missing cluster results; rebuilding aggregate dashboard"
+              exit 0
+            fi
             echo "has_results=false" >> "$GITHUB_OUTPUT"
             echo "No missing cluster results to publish"
             exit 0
@@ -111,6 +118,11 @@ jobs:
               --runs-json artifacts/runs.json
             if node -e 'const fs=require("node:fs"); const rows=JSON.parse(fs.readFileSync("artifacts/runs.json","utf8")); process.exit(rows.length === 0 ? 0 : 1)'; then
               if node -e 'const fs=require("node:fs"); const rows=JSON.parse(fs.readFileSync("artifacts/review-terminal.json","utf8")).rejections; process.exit(Array.isArray(rows) && rows.length > 0 ? 1 : 0)'; then
+                if [ "$PUBLISH_AGGREGATE" = "true" ]; then
+                  echo "has_results=true" >> "$GITHUB_OUTPUT"
+                  echo "No review-passing cluster results or terminal rejections; rebuilding aggregate dashboard"
+                  exit 0
+                fi
                 echo "has_results=false" >> "$GITHUB_OUTPUT"
                 echo "No review-passing cluster results or terminal rejections to publish"
                 exit 0
@@ -130,6 +142,11 @@ jobs:
           fi
           if node -e 'const fs=require("node:fs"); const rows=JSON.parse(fs.readFileSync("artifacts/runs.json","utf8")); process.exit(rows.length === 0 ? 0 : 1)'; then
             if node -e 'const fs=require("node:fs"); const rows=fs.existsSync("artifacts/review-terminal.json") ? JSON.parse(fs.readFileSync("artifacts/review-terminal.json","utf8")).rejections : []; process.exit(Array.isArray(rows) && rows.length > 0 ? 1 : 0)'; then
+              if [ "$PUBLISH_AGGREGATE" = "true" ]; then
+                echo "has_results=true" >> "$GITHUB_OUTPUT"
+                echo "No review-passing cluster results or terminal rejections; rebuilding aggregate dashboard"
+                exit 0
+              fi
               echo "has_results=false" >> "$GITHUB_OUTPUT"
               echo "No review-passing cluster results or terminal rejections to publish"
               exit 0
@@ -141,7 +158,7 @@ jobs:
         if: steps.download-artifacts.outputs.has_results == 'true'
         env:
           GH_TOKEN: ${{ secrets.CLOWNFISH_READ_GH_TOKEN || secrets.CLOWNFISH_GH_TOKEN || github.token }}
-          PUBLISH_AGGREGATE: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.aggregate || 'false' }}
+          PUBLISH_AGGREGATE: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.aggregate || github.event.schedule == '17 6 * * *' && 'true' || 'false' }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -149,10 +166,7 @@ jobs:
 
           git fetch origin main
           git checkout -B main origin/main
-          publish_args=(artifacts --runs-json artifacts/runs.json --review-terminal artifacts/review-terminal.json)
-          if [ "$PUBLISH_AGGREGATE" != "true" ]; then
-            publish_args+=(--skip-aggregate)
-          fi
+          publish_args=(artifacts --runs-json artifacts/runs.json --review-terminal artifacts/review-terminal.json --skip-aggregate)
           npm run publish-result -- "${publish_args[@]}"
           if [ "$PUBLISH_AGGREGATE" = "true" ]; then
             npm run finalize-open-prs -- --write-report

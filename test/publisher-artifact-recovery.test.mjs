@@ -27,6 +27,8 @@ test("backfill skips worker-only downloads without result artifacts", () => {
       fixture.artifacts,
       "--runs-json",
       fixture.runsJson,
+      "--gh-bin",
+      fakeGhPath(fixture),
     ],
     {
       cwd: repoRoot,
@@ -43,6 +45,66 @@ test("backfill skips worker-only downloads without result artifacts", () => {
   assert.equal(manifest.skipped.length, 1);
   assert.match(manifest.skipped[0].reason, /did not contain result\.json/);
   assert.equal(fs.existsSync(path.join(fixture.artifacts, "projectclownfish-100-1")), false);
+});
+
+test("backfill records exact cluster-batch child job conclusions", () => {
+  const fixture = makeFixture();
+  writeFakeBatchGh(fixture.bin);
+
+  const run = spawnSync(
+    process.execPath,
+    [
+      "scripts/backfill-cluster-results.mjs",
+      "--repo",
+      "openclaw/clownfish",
+      "--workflow",
+      "cluster-batch.yml",
+      "--conclusion",
+      "any",
+      "--limit",
+      "1",
+      "--lookback",
+      "1",
+      "--out",
+      fixture.artifacts,
+      "--runs-json",
+      fixture.runsJson,
+      "--gh-bin",
+      fakeGhPath(fixture),
+    ],
+    {
+      cwd: repoRoot,
+      env: { ...process.env, PATH: `${fixture.bin}${path.delimiter}${process.env.PATH ?? ""}` },
+      encoding: "utf8",
+    },
+  );
+
+  assert.equal(run.status, 0, run.stderr || run.stdout);
+  assert.deepEqual(
+    JSON.parse(fs.readFileSync(fixture.runsJson, "utf8")).map((row) => ({
+      run_id: row.run_id,
+      workflow_run_id: row.workflow_run_id,
+      matrix_index: row.matrix_index,
+      conclusion: row.conclusion,
+      status: row.status,
+    })),
+    [
+      {
+        run_id: "200-4-0",
+        workflow_run_id: "200",
+        matrix_index: "0",
+        conclusion: "success",
+        status: "completed",
+      },
+      {
+        run_id: "200-4-1",
+        workflow_run_id: "200",
+        matrix_index: "1",
+        conclusion: "failure",
+        status: "completed",
+      },
+    ],
+  );
 });
 
 test("filter retains only runs with a surviving result artifact", () => {
@@ -77,6 +139,8 @@ test("filter retains only runs with a surviving result artifact", () => {
       fixture.reviewReport,
       "--runs-json",
       fixture.runsJson,
+      "--gh-bin",
+      fakeGhPath(fixture),
     ],
     { cwd: repoRoot, encoding: "utf8" },
   );
@@ -144,7 +208,10 @@ test("publisher defaults to successful runs and exits before reviewing an empty 
   const workflow = fs.readFileSync(path.join(repoRoot, ".github/workflows/publish-results.yml"), "utf8");
 
   assert.match(workflow, /default: "success"/);
+  assert.match(workflow, /cron: "17 6 \* \* \*"/);
   assert.match(workflow, /BACKFILL_CONCLUSION: \${{ github\.event\.inputs\.conclusion \|\| 'success' }}/);
+  assert.match(workflow, /No missing cluster results; rebuilding aggregate dashboard/);
+  assert.match(workflow, /publish_args=\(artifacts --runs-json artifacts\/runs\.json --review-terminal artifacts\/review-terminal\.json --skip-aggregate\)/);
   assert.match(
     workflow,
     /filter-reviewed-artifacts[\s\S]*No review-passing cluster results or terminal rejections to publish/,
@@ -199,4 +266,94 @@ process.exit(1);
 `;
   const file = path.join(bin, "gh");
   fs.writeFileSync(file, script, { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, "gh.cmd"), `@node "%~dp0gh" %*\r\n`);
+}
+
+function fakeGhPath(fixture) {
+  return path.join(fixture.bin, process.platform === "win32" ? "gh.cmd" : "gh");
+}
+
+function writeFakeBatchGh(bin) {
+  const script = `#!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
+
+const args = process.argv.slice(2);
+if (args[0] === "run" && args[1] === "list") {
+  process.stdout.write(JSON.stringify([{
+    databaseId: 200,
+    status: "completed",
+    conclusion: "failure",
+    createdAt: "2026-06-21T09:49:23Z",
+    updatedAt: "2026-06-21T09:51:29Z",
+    headSha: "def",
+    url: "https://example.invalid/runs/200"
+  }]));
+  process.exit(0);
+}
+if (args[0] === "api") {
+  const endpoint = args.find((arg) => arg.includes("/actions/runs/200"));
+  if (endpoint?.endsWith("/artifacts?per_page=100")) {
+    process.stdout.write(JSON.stringify([{ artifacts: [
+      { name: "projectclownfish-200-4-0", expired: false },
+      { name: "projectclownfish-200-4-1", expired: false }
+    ] }]));
+    process.exit(0);
+  }
+  if (endpoint?.endsWith("/actions/runs/200")) {
+    process.stdout.write(JSON.stringify({ run_attempt: 4 }));
+    process.exit(0);
+  }
+}
+if (args[0] === "run" && args[1] === "view") {
+  if (args[args.indexOf("--attempt") + 1] !== "4") {
+    process.stderr.write(\`expected --attempt 4, got: \${args.join(" ")}\\n\`);
+    process.exit(1);
+  }
+  process.stdout.write(JSON.stringify({
+    jobs: [
+      {
+        name: "Plan cluster (jobs/openclaw/inbox/batch-a.md)",
+        status: "completed",
+        conclusion: "success",
+        startedAt: "2026-06-21T09:49:40Z",
+        completedAt: "2026-06-21T09:50:40Z"
+      },
+      {
+        name: "Plan cluster (jobs/openclaw/inbox/batch-b.md)",
+        status: "completed",
+        conclusion: "failure",
+        startedAt: "2026-06-21T09:49:41Z",
+        completedAt: "2026-06-21T09:51:00Z"
+      }
+    ]
+  }));
+  process.exit(0);
+}
+if (args[0] === "run" && args[1] === "download") {
+  const destination = args[args.indexOf("--dir") + 1];
+  writeResult(destination, "projectclownfish-200-4-0", "batch-a", "jobs/openclaw/inbox/batch-a.md");
+  writeResult(destination, "projectclownfish-200-4-1", "batch-b", "jobs/openclaw/inbox/batch-b.md");
+  process.exit(0);
+}
+process.stderr.write(\`unexpected gh invocation: \${args.join(" ")}\\n\`);
+process.exit(1);
+
+function writeResult(destination, artifactName, clusterId, sourceJob) {
+  const runDir = path.join(destination, artifactName, clusterId);
+  fs.mkdirSync(runDir, { recursive: true });
+  fs.writeFileSync(path.join(runDir, "result.json"), JSON.stringify({
+    repo: "openclaw/openclaw",
+    cluster_id: clusterId,
+    mode: "plan",
+    status: "planned",
+    actions: [],
+    needs_human: []
+  }));
+  fs.writeFileSync(path.join(runDir, "cluster-plan.json"), JSON.stringify({ source_job: sourceJob }));
+}
+`;
+  const file = path.join(bin, "gh");
+  fs.writeFileSync(file, script, { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, "gh.cmd"), `@node "%~dp0gh" %*\r\n`);
 }
